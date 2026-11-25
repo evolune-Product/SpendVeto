@@ -59,17 +59,28 @@ export function mailerFromEnv(env = process.env, fetchImpl = fetch) {
   }
   const config = PROVIDERS[name] && from ? PROVIDERS[name](env) : null;
   if (!config) return null;
+  // Brevo shows SMTP keys (xsmtpsib-) and API keys (xkeysib-) on one page, and
+  // its API answers an SMTP key with a bare "Key not found" — name it instead.
+  const misconfigured = name === "brevo" && /^xsmtpsib-/.test(env.BREVO_API_KEY)
+    ? "BREVO_API_KEY is an SMTP key (xsmtpsib-…). SpendVeto calls Brevo's API, which needs an API key (xkeysib-…): Brevo → SMTP & API → API keys → Generate a new API key"
+    : null;
   return {
     provider: name,
     // `tag` groups messages in the provider's dashboard (signup-link, welcome, console-invite…).
     async send({ to, subject, text, html, tag }) {
+      if (misconfigured) throw new Error(misconfigured);
       const res = await fetchImpl(config.url, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...config.headers },
         body: JSON.stringify(config.body({ from, replyTo, to, subject, text, html, tag })),
         signal: AbortSignal.timeout(10_000),
       });
-      if (!res.ok) throw new Error(`mail provider answered ${res.status}`);
+      // The provider's own reason ("unrecognised IP address", "Key not found"…)
+      // is what makes a failure fixable, so it travels with the status.
+      if (!res.ok) {
+        const reason = String((await res.text?.().catch(() => "")) || "").replace(/\s+/g, " ").slice(0, 300);
+        throw new Error(`mail provider answered ${res.status}${reason ? `: ${reason}` : ""}`);
+      }
     },
   };
 }
