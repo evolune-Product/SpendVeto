@@ -32,3 +32,10 @@ site/
 dashboard/dist/
 dashboard/.ssr/
 web/.build/
+# Local-only material — never pushed.
+launch/
+.claude/
+CONTABO_DEPLOYMENT_GUIDE*.md
+GTM_FUNDING_STRATEGY.md
+SpendVeto_Cost_Model_and_Runway.*
+spendveto_feature.md
