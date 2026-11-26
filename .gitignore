@@ -16,6 +16,9 @@ data/upto.json
 data/authcapture.json
 data/cards.json
 data/payouts.json
+data/payees.json
+data/approvals.json
+data/day-tallies.json
 data/rebilling.json
 data/attestations.json
 data/reputation.json

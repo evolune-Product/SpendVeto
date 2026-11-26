@@ -122,7 +122,7 @@ class McpStdio {
 }
 
 // Fresh state for a deterministic run.
-for (const f of ["data/ledger.json", "data/balances.json", "data/delegations.json", "data/children.json", "data/freezes.json", "data/waitlist.json", "data/tools.json", "data/agents.json", "data/shadow-policy.json", "data/shadow-log.json", "data/api-keys.json", "data/users.json", "data/sessions.json", "data/consents.json", "data/upto.json", "data/authcapture.json", "data/cards.json", "data/payouts.json", "data/rebilling.json", "data/attestations.json", "data/reputation.json", "data/mpp.json", "data/outofband.json"]) {
+for (const f of ["data/ledger.json", "data/balances.json", "data/delegations.json", "data/children.json", "data/freezes.json", "data/waitlist.json", "data/tools.json", "data/agents.json", "data/shadow-policy.json", "data/shadow-log.json", "data/api-keys.json", "data/users.json", "data/sessions.json", "data/consents.json", "data/upto.json", "data/authcapture.json", "data/cards.json", "data/payouts.json", "data/rebilling.json", "data/attestations.json", "data/reputation.json", "data/mpp.json", "data/outofband.json", "data/approvals.json", "data/payees.json", "data/day-tallies.json"]) {
   const p = `${ROOT}${f}`;
   if (existsSync(p)) unlinkSync(p);
 }
@@ -193,6 +193,8 @@ const server = spawn("node", ["server/index.js"], {
     RAZORPAYX_KEY_SECRET: "rzp_verify_secret",
     RAZORPAYX_ACCOUNT_NUMBER: "7878780080316316",
     RAZORPAY_API_BASE: "http://localhost:8496",
+    RAZORPAYX_WEBHOOK_SECRET: "rzpx_verify_webhook_secret",
+    RAZORPAYX_VALIDATION_ACCOUNT: "7878780080316316",
     PAYPAL_CLIENT_ID: "paypal_verify_id",
     PAYPAL_CLIENT_SECRET: "paypal_verify_secret",
     PAYPAL_API_BASE: "http://localhost:8496",
@@ -3399,7 +3401,17 @@ try {
       const json = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
       if (req.url === "/v1/transfers") { const f = new URLSearchParams(body); return json(200, { id: `tr_${fiatSeen.length}`, object: "transfer", amount: Number(f.get("amount")), currency: f.get("currency"), destination: f.get("destination"), reversed: false }); }
       if (req.url === "/v1/billing/meter_events") { const f = new URLSearchParams(body); return json(200, { object: "billing.meter_event", event_name: f.get("event_name"), identifier: f.get("identifier"), payload: { stripe_customer_id: f.get("payload[stripe_customer_id]"), value: f.get("payload[value]") } }); }
-      if (req.url === "/v1/payouts") { const b = JSON.parse(body || "{}"); return json(200, { id: "pout_verify1", entity: "payout", amount: b.amount, currency: b.currency, status: "processing", mode: b.mode }); }
+      if (req.url === "/v1/payouts") { const b = JSON.parse(body || "{}"); return json(200, { id: `pout_verify${fiatSeen.length}`, entity: "payout", amount: b.amount, currency: b.currency, status: "processing", mode: b.mode, notes: b.notes }); }
+      // RazorpayX payees from a UPI ID: contact, VPA fund account, and Fund
+      // Account Validation — completed at once, or "created" and fetched later.
+      if (req.url === "/v1/contacts") { const b = JSON.parse(body || "{}"); return json(200, { id: `cont_verify${fiatSeen.length}`, entity: "contact", name: b.name, type: b.type, active: true }); }
+      if (req.url === "/v1/fund_accounts") { const b = JSON.parse(body || "{}"); return json(200, { id: `fa_vpa${String(b.vpa?.address).replace(/[^a-z0-9]/gi, "")}`, entity: "fund_account", contact_id: b.contact_id, account_type: "vpa", vpa: { address: b.vpa?.address }, active: true }); }
+      if (req.url === "/v1/fund_accounts/validations") {
+        const address = JSON.parse(body || "{}").fund_account?.vpa?.address;
+        if (address === "suresh@ybl") return json(200, { id: "fav_pending", entity: "fund_account.validation", status: "created", validation_results: { account_status: null, registered_name: null } });
+        return json(200, { id: `fav_${fiatSeen.length}`, entity: "fund_account.validation", status: "completed", validation_results: address === "dead@okaxis" ? { account_status: "invalid", registered_name: null } : { account_status: "active", registered_name: "RAMESH KUMAR" } });
+      }
+      if (req.url === "/v1/fund_accounts/validations/fav_pending") return json(200, { id: "fav_pending", entity: "fund_account.validation", status: "completed", validation_results: { account_status: "active", registered_name: "SURESH PATEL" } });
       if (req.url === "/v1/oauth2/token") return json(200, { access_token: "A21AA_verify_token", token_type: "Bearer", expires_in: 32400 });
       if (req.url === "/v1/payments/payouts") { const b = JSON.parse(body || "{}"); const denied = b.items?.[0]?.receiver === "denied@example.com"; return json(201, { batch_header: { payout_batch_id: `PB_${fiatSeen.length}`, batch_status: denied ? "DENIED" : "PENDING" } }); }
       if (req.url === "/api/payment_orders") { const b = JSON.parse(body || "{}"); return json(200, { id: "6f1c0b1e-0000-4000-8000-0000000000aa", type: b.type, amount: b.amount, direction: b.direction, status: "approved" }); }
@@ -3495,6 +3507,90 @@ try {
     `${overCapPay.body.code} / ${noTokenPay.body.code} / providers=${providers.providers.map((x) => x.id).join(",")}`
   );
 
+  // --- Rupees governed in rupees: INR payouts with no USD rate at all ---
+  writeFileSync(`${ROOT}data/policy.json`, JSON.stringify({ ...FIAT_POLICY, payouts: { ...FIAT_POLICY.payouts, allowedPayees: [...FIAT_POLICY.payouts.allowedPayees, "Ramesh@OKICICI"], fxRates: {}, currencyCaps: { INR: { maxPerPayout: 20000, dailyBudget: 30000, requireApprovalAbove: 15000 } } } }, null, 2));
+  const inrPay = (amount, extra = {}) => payout({ provider: "razorpayx", amount, currency: "INR", payee: "fa_00000000000001", method: "IMPS", purpose: "vendor bill", ...extra });
+  const inrOk = await inrPay(12000);
+  const inrOkReq = fiatCalls("/v1/payouts").at(-1);
+  const inrBig = await inrPay(16000);
+  const inrDay = await inrPay(19999);
+  const inrOver = await inrPay(25000);
+  const inrLedger = (await fetch(`${BASE}/api/ledger`).then((r) => r.json())).entries.find((e) => e.payoutId === inrOk.body.payout?.id && e.status === "paid");
+  check(
+    "INR payouts are governed in rupees with no exchange rate declared: under the ₹ caps one executes in paise, one above the ₹15,000 threshold waits for a human, one past the rolling ₹ day and one over the ₹ per-payout cap are refused — and the ledger records the rupees without inventing a dollar figure",
+    inrOk.status === 201 && inrOk.body.payout?.amountUSD === null && JSON.parse(inrOkReq?.body || "{}").amount === 1200000 &&
+      inrBig.status === 202 && inrBig.body.payout?.status === "awaiting_approval" && inrDay.body.code === "payout_daily_budget" && /₹30,000\.00/.test(inrDay.body.reason) && inrOver.body.code === "payout_cap" &&
+      inrLedger?.currency === "INR" && inrLedger.originalAmount === 12000 && inrLedger.usdUnpriced === true && inrLedger.amount === 0,
+    `ok=${inrOk.status} big=${inrBig.status} day=${inrDay.body.code} over=${inrOver.body.code} ledger=${inrLedger?.originalAmount}/${inrLedger?.usdUnpriced}`
+  );
+  const inrApproval = (await fetch(`${BASE}/api/approvals`).then((r) => r.json())).approvals.find((a) => a.id === inrBig.body.approvalId);
+  check(
+    "the human deciding a rupee payout sees it in rupees: the approval carries ₹16,000.00, the payee and why it waits, not a $null price",
+    inrApproval?.details?.amountLabel === "₹16,000.00" && inrApproval.details.currency === "INR" && /threshold \(₹15,000\.00\)/.test(inrApproval.details.reason),
+    JSON.stringify(inrApproval?.details)
+  );
+
+  // --- Paying a UPI ID: RazorpayX contact + VPA fund account + whose account it is ---
+  const vpaPay = await inrPay(500, { payee: "ramesh@okicici", payeeName: "Ramesh Kumar", method: undefined, idempotencyKey: "vpa-1" });
+  const vpaSetup = { contact: fiatCalls("/v1/contacts"), fa: fiatCalls("/v1/fund_accounts"), validation: fiatCalls("/v1/fund_accounts/validations") };
+  const vpaPayoutReq = JSON.parse(fiatCalls("/v1/payouts").at(-1)?.body || "{}");
+  const vpaAgain = await inrPay(300, { payee: "ramesh@okicici", payeeName: "R. Kumar", method: undefined });
+  const payeesFile = readFileSync(`${ROOT}data/payees.json`, "utf8");
+  const payoutsView = JSON.stringify(await fetch(`${BASE}/api/payouts`).then((r) => r.json()));
+  check(
+    "an agent pays a UPI ID: SpendVeto creates the RazorpayX contact and VPA fund account in RazorpayX's formats, asks whose account it is, pays the fund account by UPI — and the next payout to it reuses them; the UPI ID is stored and shown only masked",
+    vpaPay.status === 201 && vpaPay.body.payout?.payee === "fa_vparameshokicici" && vpaPay.body.payout?.payeeVpa === "ra***@okicici" && vpaPay.body.payout?.nameCheck?.match === "match" &&
+      JSON.parse(vpaSetup.contact[0]?.body || "{}").name === "Ramesh Kumar" && JSON.parse(vpaSetup.fa[0]?.body || "{}").account_type === "vpa" && JSON.parse(vpaSetup.fa[0]?.body || "{}").vpa?.address === "ramesh@okicici" &&
+      JSON.parse(vpaSetup.validation[0]?.body || "{}").source_account_number === "7878780080316316" && vpaPayoutReq.fund_account_id === vpaPay.body.payout?.payee && vpaPayoutReq.mode === "UPI" &&
+      vpaAgain.status === 201 && vpaAgain.body.payout?.nameCheck?.match === "partial" && fiatCalls("/v1/contacts").length === 1 && fiatCalls("/v1/fund_accounts/validations").length === 1 &&
+      !payeesFile.includes("ramesh@okicici") && !payoutsView.includes("ramesh@okicici"),
+    `pay=${vpaPay.status}/${vpaPay.body.payout?.payee} match=${vpaPay.body.payout?.nameCheck?.match} again=${vpaAgain.status} contacts=${fiatCalls("/v1/contacts").length}`
+  );
+  const payoutsBefore = fiatCalls("/v1/payouts").length;
+  const vpaWrongName = await inrPay(400, { payee: "ramesh@okicici", payeeName: "Suresh Patel", method: undefined });
+  const vpaDead = await inrPay(400, { payee: "dead@okaxis", payeeName: "Some One", method: undefined });
+  const vpaPending = await inrPay(400, { payee: "suresh@ybl", payeeName: "Suresh Patel", method: undefined });
+  const vpaNoName = await inrPay(400, { payee: "anyone@okhdfc", method: undefined });
+  const wrongNameApproval = (await fetch(`${BASE}/api/approvals`).then((r) => r.json())).approvals.find((a) => a.id === vpaWrongName.body.approvalId);
+  check(
+    "a name that doesn't match the account waits for a human even for an allowlisted UPI ID, who sees the registered name; a UPI ID RazorpayX reports invalid is refused; a validation still running is fetched until it answers; and a UPI ID with no expected name is refused — none of them pays anyone",
+    vpaWrongName.status === 202 && /registered to "RAMESH KUMAR", not "Suresh Patel"/.test(vpaWrongName.body.reason) && wrongNameApproval?.details?.registeredName === "RAMESH KUMAR" && wrongNameApproval.details.nameCheck === "no_match" &&
+      vpaDead.status === 403 && vpaDead.body.code === "payout_payee_invalid" && vpaPending.status === 202 && vpaPending.body.payout?.nameCheck?.registeredName === "SURESH PATEL" && vpaPending.body.payout?.nameCheck?.match === "match" &&
+      vpaNoName.status === 400 && fiatCalls("/v1/payouts").length === payoutsBefore,
+    `wrong=${vpaWrongName.status} dead=${vpaDead.body.code} pending=${vpaPending.body.payout?.nameCheck?.registeredName} noName=${vpaNoName.status}`
+  );
+
+  // --- RazorpayX status webhooks: what happened after RazorpayX accepted a payout ---
+  const rzpxHook = (event, payoutEntity, eventId, secret = "rzpx_verify_webhook_secret") => {
+    const raw = JSON.stringify({ entity: "event", event, contains: ["payout"], payload: { payout: { entity: payoutEntity } }, created_at: Math.floor(Date.now() / 1000) });
+    return fetch(`${BASE}/api/payouts/webhooks/razorpayx`, { method: "POST", headers: { "Content-Type": "application/json", "X-Razorpay-Signature": createHmac("sha256", secret).update(raw).digest("hex"), "X-Razorpay-Event-Id": eventId }, body: raw }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  };
+  const vpaPaid = vpaPay.body.payout;
+  const forgedHook = await rzpxHook("payout.reversed", { id: vpaPaid.providerId, status: "reversed" }, "evt_forged", "not-the-secret");
+  const processedHook = await rzpxHook("payout.processed", { id: vpaPaid.providerId, status: "processed", utr: "UTR123456789012", notes: { spendveto_payout: vpaPaid.id } }, "evt_processed");
+  const replayedHook = await rzpxHook("payout.processed", { id: vpaPaid.providerId, status: "processed", utr: "UTR123456789012" }, "evt_processed");
+  const afterProcessed = (await fetch(`${BASE}/api/payouts`).then((r) => r.json())).payouts.find((x) => x.id === vpaPaid.id);
+  check(
+    "a RazorpayX webhook is believed only with a valid X-Razorpay-Signature (HMAC-SHA256 of the exact body): a forged reversal is refused, a processed payout records its UTR, and a redelivered event is recorded once",
+    forgedHook.status === 401 && processedHook.status === 200 && afterProcessed?.status === "executed" && afterProcessed.providerStatus === "processed" && afterProcessed.utr === "UTR123456789012" &&
+      replayedHook.body.duplicate === true && afterProcessed.webhookEvents?.length === 1,
+    `forged=${forgedHook.status} processed=${afterProcessed?.providerStatus} utr=${afterProcessed?.utr} replay=${replayedHook.body.duplicate}`
+  );
+  const reversed = inrOk.body.payout;
+  const reversedHook = await rzpxHook("payout.reversed", { id: reversed.providerId, status: "reversed", status_details: { description: "beneficiary bank rejected the credit" } }, "evt_reversed");
+  const lateProcessed = await rzpxHook("payout.processed", { id: reversed.providerId, status: "processed" }, "evt_late");
+  const strangerHook = await rzpxHook("payout.processed", { id: "pout_someone_else", status: "processed" }, "evt_stranger");
+  const afterReversal = await fetch(`${BASE}/api/payouts`).then((r) => r.json());
+  const reversedRow = afterReversal.payouts.find((x) => x.id === reversed.id);
+  const reversalEntry = (await fetch(`${BASE}/api/ledger`).then((r) => r.json())).entries.find((e) => e.payoutId === reversed.id && e.status === "reversed");
+  check(
+    "a payout RazorpayX reverses after it was paid is marked reversed and booked to the ledger with the bank's reason; a 'processed' delivered out of order afterwards doesn't bring it back, and a payout this server didn't make is ignored",
+    reversedHook.status === 200 && reversedRow?.status === "reversed" && reversedRow.statusNote === "beneficiary bank rejected the credit" && reversalEntry?.code === "payout_reversed" && reversalEntry.amount === 0 &&
+      lateProcessed.status === 200 && reversedRow.providerStatus === "reversed" && afterReversal.totals.reversed === 1 && /not a payout this server made/.test(strangerHook.body.ignored || ""),
+    `row=${reversedRow?.status}/${reversedRow?.providerStatus} entry=${reversalEntry?.code} stranger=${strangerHook.body.ignored}`
+  );
+  writeFileSync(`${ROOT}data/policy.json`, JSON.stringify(FIAT_POLICY, null, 2));
+
   // --- AI FinOps: tags, tag budgets, one cost view, FOCUS export; rebilling ---
   const finLlm = createServer((req, res) => {
     let body = "";
@@ -3581,6 +3677,40 @@ try {
     "SPENDVETO_DATA_DIR relocates every runtime file: `spendveto budget 7` with no server running writes the policy there, and a server booted on it reads that budget and keeps its state there — an installed copy never writes into its own package",
     cliBudget.status === 0 && JSON.parse(readFileSync(join(tmpData, "policy.json"), "utf8")).llm?.dailyBudgetUSD === 7 && relocatedSettings.settings?.dailyBudgetUSD === 7 && existsSync(join(tmpData, "freezes.json")),
     `cli=${cliBudget.status} served=${relocatedSettings.settings?.dailyBudgetUSD} freezes=${existsSync(join(tmpData, "freezes.json"))}`
+  );
+  // A restart (every deploy is one) must not forget what's waiting on a human
+  // or what an agent already spent today: same data directory, a new process.
+  const bootRelocated = async () => {
+    const proc = spawn("node", ["server/index.js"], { cwd: ROOT, env: { ...process.env, PORT: "8391", SPENDVETO_MODE: "simulate", SPENDVETO_DATA_DIR: tmpData, SPENDVETO_ANTHROPIC_UPSTREAM: "http://localhost:9" }, stdio: ["ignore", "pipe", "pipe"] });
+    for (let i = 0; i < 50; i++) {
+      await sleep(200);
+      try { if ((await fetch("http://localhost:8391/api/llm/settings")).ok) break; } catch {}
+    }
+    return proc;
+  };
+  const stopRelocated = async (proc) => {
+    const exited = new Promise((r) => proc.once("exit", r));
+    proc.kill();
+    await Promise.race([exited, sleep(3000)]);
+    await sleep(200);
+  };
+  writeFileSync(join(tmpData, "policy.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(tmpData, "policy.json"), "utf8")), upi: { maxPerDayINR: 1000 } }, null, 2));
+  const relPost = (path, body) => fetch(`http://localhost:8391${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => ({})) }));
+  const restartMandate = { id: "m_restart", payeeVpa: "netflix@okhdfc", category: "entertainment", amountINR: 600, notifiedAt: new Date(Date.now() - 30 * 3600e3).toISOString() };
+  const RESTART_AGENT = "0x4444444444444444444444444444444444444444";
+  let relProc = await bootRelocated();
+  const waiting = await relPost("/api/approvals", { address: RESTART_AGENT, resource: "payout:razorpayx:fa_restart", price: 12 });
+  const firstUpi = await relPost("/api/upi/evaluate", { agent: RESTART_AGENT, mandate: restartMandate });
+  await stopRelocated(relProc);
+  relProc = await bootRelocated();
+  const stillWaiting = await fetch(`http://localhost:8391/api/approvals/${waiting.body.id}`).then((r) => r.json()).catch(() => ({}));
+  const decidedAfter = await relPost(`/api/approvals/${waiting.body.id}/decide`, { decision: "approved" });
+  const secondUpi = await relPost("/api/upi/evaluate", { agent: RESTART_AGENT, mandate: { ...restartMandate, id: "m_restart2" } });
+  await stopRelocated(relProc);
+  check(
+    "a restart forgets nothing that matters: an approval created before it is still pending afterwards and a human can approve it, and an agent's UPI spend for the day still counts — ₹600 before the restart and ₹600 after is over a ₹1,000 daily cap",
+    waiting.status === 201 && stillWaiting.status === "pending" && decidedAfter.body.status === "approved" && firstUpi.body.decision === "allow" && secondUpi.body.code === "day_cap",
+    `pending=${stillWaiting.status} decided=${decidedAfter.body.status} upi=${firstUpi.body.decision}/${secondUpi.body.code}`
   );
   writeFileSync(`${ROOT}data/policy.json`, JSON.stringify(LOOSE_POLICY, null, 2));
 
@@ -3889,7 +4019,7 @@ try {
     allowedHoursUTC: { start: 22, end: 6 }, categoryCapsUSD: { content: 0.5, payout: 2000 }, billingWebhookUrl: "https://billing.example/hook", billingSigningSecret: "s",
     llm: { ...LLM_BASE_POLICY.llm, mode: "observe", sessionBudgetUSD: null, approvalAboveUSD: 2, allowedModels: null, blockedModels: ["o1-pro"], identityFrom: "credential", prices: { "my-model": { inputPerM: 1, outputPerM: 2 } }, unknownModelRates: { openai: { inputPerM: 5, outputPerM: 20 } }, tagBudgets: { "customer=cus_123": { dailyUSD: 5 } } },
     cards: { maxAuthorizationUSD: 200, blockedMccs: ["7995", 6051], allowedMccs: null, allowedCurrencies: ["usd", "eur"] },
-    payouts: { maxPerPayoutUSD: 500, allowedPayees: ["fa_123"], allowedPurposes: ["refund", "vendor_bill"], fxRates: { INR: 0.012 }, requireAgentToken: true },
+    payouts: { maxPerPayoutUSD: 500, allowedPayees: ["fa_123", "ramesh@okicici"], allowedPurposes: ["refund", "vendor_bill"], fxRates: { INR: 0.012 }, currencyCaps: { INR: { maxPerPayout: 10000, dailyBudget: 50000, requireApprovalAbove: 5000 } }, requireAgentToken: true },
     rebilling: { enabled: true, markupPct: 25, eventName: "spendveto_ai_usage", customerTag: "customer" }, finops: { billingAccountId: "acme", billingAccountName: "Acme" },
     authCapture: { maxHoldSeconds: 86400, allowedFlows: ["escrow"], allowedOperators: null }, attestations: { ttlSeconds: 120, trustedIssuers: [ISSUER], requireOnCatalog: false },
     reputation: { trustedPublishers: [orgB.address], importedAction: "review", publisherName: "Acme" },

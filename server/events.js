@@ -27,7 +27,7 @@ export function decisionEvents({ since, until, status, address, limit } = {}) {
     schema: "spendveto.decision.v1",
     ts: e.ts,
     agent: e.address || null,
-    decision: e.status, // paid | blocked | failed
+    decision: e.status, // paid | blocked | failed | reversed (a payout its provider reversed after paying)
     resource: e.resource || null,
     amountUSD: e.amount != null ? Number(e.amount) : null,
     chain: e.chain || null,

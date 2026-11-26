@@ -2,6 +2,20 @@
 
 Every feature listed here is exercised by the end-to-end suite (`npm run verify`) — the suite grew from 33 assertions at the first public cut to **114** at v0.7.0. If a claim isn't an assertion, it doesn't ship.
 
+## Real-money INR payouts: UPI IDs, rupee limits, RazorpayX webhooks, nothing lost on restart — 2026-11-26
+
+- **Approvals are stored** (`server/approvals.js` → `data/approvals.json`, or Postgres). Every restart or deploy used to drop every pending approval, so a payout waiting a day for its human quietly expired. The one-click link secret is stored with them, so an alert's links keep working too. Decided approvals are kept a week.
+- **Daily totals are stored** (`server/day-tally.js`). The UPI, EU, UK, Brazil and US evaluators kept each agent's spend for the day in memory, so a restart reset it to zero and lifted the daily cap for the rest of the day.
+- **Rupees governed in rupees.** `policy.payouts.currencyCaps` sets per-payout, daily and approval limits in a payout's own currency; INR has defaults (₹50,000 / ₹2,00,000 / ₹25,000), so an INR payout no longer needs an exchange rate. With a rate declared, the USD limits apply as well. The approver sees "₹16,000.00", not a dollar figure. A currency with neither caps nor a rate is still refused.
+- **Pay a UPI ID.** `payee: "name@bank"` with `payeeName` on RazorpayX: SpendVeto creates the contact and VPA fund account once and, where RazorpayX account validation is available (`RAZORPAYX_VALIDATION_ACCOUNT` — RazorpayX Lite, live mode), asks whose account it is. A name that doesn't match always waits for a human, an invalid UPI ID is refused, and without validation the approval says the name is unverified. UPI IDs are stored as a digest and shown masked.
+- **RazorpayX payout webhooks** (`POST /api/payouts/webhooks/razorpayx`, `RAZORPAYX_WEBHOOK_SECRET`): HMAC-checked over the raw body; a processed payout records its UTR; a reversed or failed one is marked, booked to the ledger (status `reversed`) and alerted. Redeliveries count once, and a late "processed" can't undo a reversal.
+- Console: approvals show the amount in its own currency, the masked payee and the name check; Payouts shows rupee totals, UTRs, reversals and whether the status webhook is set up.
+- **One payout decision at a time per agent.** Deciding a payout can wait on the network (a delegation check, setting up a UPI ID) before it's saved; two simultaneous payouts could both have passed the same daily cap, and a quick retry could have slipped past its idempotency key. Different agents still run in parallel.
+- The open approval-poll route (`GET /api/approvals/:id`, readable without a key so an agent can poll) returns the decision only — never a payout's details, which carry the payee's registered name.
+- Names in Indian scripts compare correctly: vowel signs (matras) are part of the word.
+- **`npm run test:payouts`** — 65 deeper checks against a real server and a mock of RazorpayX: malformed input, forged / replayed / oversized webhooks, raw UPI IDs never written or returned, auth, races, concurrent payouts against one cap, a hard kill and restart, pruning, latency with 2,000 stored approvals, and Postgres storage when a test database is set. Not in the verify count (it needs the test database for its last part).
+- **Verify: 518** (+7).
+
 ## Email: Brevo, Console invites by email, welcome email — 2026-10-28
 
 - **One mail module for both services** (`server/mailer.js`, moved from `govern/`): Brevo added alongside Resend and Postmark, plus a `console` provider for local work. `SPENDVETO_MAIL_REPLY_TO` gives the noreply sender somewhere for replies to go; every message carries a tag for the provider's dashboard. One email layout (`renderEmail`) escapes every value it's given.

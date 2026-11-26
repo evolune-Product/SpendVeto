@@ -60,6 +60,7 @@ const attr = (key, value) => {
 // STATUS_CODE_OK = 1, STATUS_CODE_ERROR = 2.
 function statusFor(decision) {
   if (decision === "failed") return { code: 2, message: "settlement failed" };
+  if (decision === "reversed") return { code: 2, message: "payout reversed after settlement" };
   return { code: 1 };
 }
 

@@ -53,6 +53,7 @@ import { decisionSpans, toOtlpPayload, exportSpans } from "./otel.js";
 import { createLlmGuard, pseudoAddress } from "./llmguard.js";
 import { createCardRouter, cardSettings } from "./cards.js";
 import { createPayouts } from "./payouts.js";
+import { createDayTally } from "./day-tally.js";
 import { costReport, focusRows, toFocusCsv, createRebiller, rebillingSettings } from "./finops.js";
 import { mintAttestation, verifyAttestation, ATTESTATION_PREFIX, ATTESTATION_HEADER, ATTESTATION_MESSAGE_PREFIX, ATTESTATION_DEFAULT_TTL_SECONDS, ATTESTATION_MAX_TTL_SECONDS, ATTESTATION_RAILS } from "./attestations.js";
 import { createReputation, reputationSettings, FEED_SPEC, FEED_MESSAGE_PREFIX } from "./reputation.js";
@@ -176,6 +177,14 @@ app.use(createCardRouter({
   childAddress: childAddressFor,
   reputationCheck: (subjects) => reputation.check(subjects),
 }));
+
+// RazorpayX payout status webhooks (server/payouts.js): signed over the exact
+// bytes received, so mounted before the JSON parser too. `payouts` is created
+// further down; nothing reaches this route before the server is listening.
+app.post("/api/payouts/webhooks/razorpayx", express.raw({ type: () => true, limit: "1mb" }), (req, res) => {
+  const out = payouts.razorpayxWebhook(Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0), req.get("x-razorpay-signature"), req.get("x-razorpay-event-id"));
+  res.status(out.status).json(out.json);
+});
 
 app.use(express.json());
 // Cross-origin reads are for what is public on purpose: the open standards
@@ -1038,10 +1047,14 @@ app.get("/api/approvals", requireAuth("viewer"), (req, res) => {
   res.json({ approvals: listApprovals() });
 });
 
+// Open even with auth on — an agent polls its own approval here — so it
+// answers with the decision only: a payout's details (the payee's registered
+// name, the masked UPI ID) are for the Console's authenticated list.
 app.get("/api/approvals/:id", (req, res) => {
   const record = getApproval(req.params.id);
   if (!record) return res.status(404).json({ error: "not found" });
-  res.json(record);
+  const { details, ...decision } = record;
+  res.json(decision);
 });
 
 // GET variant of decide, so the webhook's one-click links work from a chat
@@ -1483,7 +1496,8 @@ app.get("/api/mpp", (req, res) => {
 // UPI mandate governance (India). Decides allow / requires_approval / deny for a UPI mandate debit with the RBI
 // e-mandate framework's rules, deterministically, and signs the verdict in INR. It never initiates or settles
 // anything on UPI, and "requires_approval" always means a human completes the customer's authentication (server/upi.js).
-const upiSpentToday = new Map(); // agent -> { day, total } — process-lifetime tally of allow verdicts this evaluator issued
+// Each region's daily total of allowed verdicts is stored (server/day-tally.js), so a restart can't reset a daily cap.
+const dayTally = createDayTally(dataPath("day-tallies.json"));
 app.post("/api/upi/evaluate", async (req, res) => {
   const { agent, mandate } = req.body || {};
   if (!/^0x[0-9a-fA-F]{40}$/.test(agent || "")) return res.status(400).json({ error: "agent must be a 0x-prefixed 20-byte address" });
@@ -1493,12 +1507,11 @@ app.post("/api/upi/evaluate", async (req, res) => {
     upiPolicy = JSON.parse(readFileSync(POLICY_FILE, "utf8")).upi || {};
   } catch {}
   const day = new Date().toISOString().slice(0, 10);
-  const tally = upiSpentToday.get(agent);
-  const spentTodayINR = tally && tally.day === day ? tally.total : 0;
+  const spentTodayINR = dayTally.spent("upi", agent, day);
 
   const ts = new Date().toISOString();
   const v = evaluateUpiMandate(mandate, { policy: upiPolicy, spentTodayINR });
-  if (v.decision === "allow") upiSpentToday.set(agent, { day, total: Math.round((spentTodayINR + Number(mandate.amountINR)) * 100) / 100 });
+  if (v.decision === "allow") dayTally.add("upi", agent, day, Number(mandate.amountINR));
 
   const payeeMasked = maskVpa(mandate?.payeeVpa);
   const signed = await signUpiDecision({ id: mandate?.id, agent, amountINR: Number(mandate?.amountINR) || 0, payeeMasked, verdict: v.decision, code: v.code, ts });
@@ -1521,7 +1534,6 @@ app.post("/api/upi/evaluate", async (req, res) => {
 // / deny with the RTS's own exemption math (Art. 10 one-off low-value, Art. 14(1) recurring fixed-amount, Art. 18
 // transaction-risk-analysis), and signs the verdict in EUR. Never initiates or settles anything on SEPA, and
 // "requires_approval" always means the payer completes Strong Customer Authentication themselves (server/eu-sepa.js).
-const euSpentToday = new Map(); // agent -> { day, total }
 app.post("/api/eu/evaluate", async (req, res) => {
   const { agent, mandate } = req.body || {};
   if (!/^0x[0-9a-fA-F]{40}$/.test(agent || "")) return res.status(400).json({ error: "agent must be a 0x-prefixed 20-byte address" });
@@ -1531,12 +1543,11 @@ app.post("/api/eu/evaluate", async (req, res) => {
     euPolicy = JSON.parse(readFileSync(POLICY_FILE, "utf8")).eu || {};
   } catch {}
   const day = new Date().toISOString().slice(0, 10);
-  const tally = euSpentToday.get(agent);
-  const spentTodayEUR = tally && tally.day === day ? tally.total : 0;
+  const spentTodayEUR = dayTally.spent("eu", agent, day);
 
   const ts = new Date().toISOString();
   const v = evaluateSepaDebit(mandate, { policy: euPolicy, spentTodayEUR });
-  if (v.decision === "allow") euSpentToday.set(agent, { day, total: Math.round((spentTodayEUR + Number(mandate.amountEUR)) * 100) / 100 });
+  if (v.decision === "allow") dayTally.add("eu", agent, day, Number(mandate.amountEUR));
 
   const payeeMasked = maskIban(mandate?.payeeIban);
   const signed = await signEuDecision({ id: mandate?.id, agent, amountEUR: Number(mandate?.amountEUR) || 0, payeeMasked, verdict: v.decision, code: v.code, ts });
@@ -1559,7 +1570,6 @@ app.post("/api/eu/evaluate", async (req, res) => {
 // of Payee results and the PSR's APP fraud reimbursement cap, and signs the verdict in GBP. Never initiates or
 // settles a Faster Payments transaction, and "requires_approval" always means the payer makes the call themselves
 // (server/uk-fps.js).
-const ukSpentToday = new Map(); // agent -> { day, total }
 app.post("/api/uk/evaluate", async (req, res) => {
   const { agent, payment } = req.body || {};
   if (!/^0x[0-9a-fA-F]{40}$/.test(agent || "")) return res.status(400).json({ error: "agent must be a 0x-prefixed 20-byte address" });
@@ -1569,12 +1579,11 @@ app.post("/api/uk/evaluate", async (req, res) => {
     ukPolicy = JSON.parse(readFileSync(POLICY_FILE, "utf8")).uk || {};
   } catch {}
   const day = new Date().toISOString().slice(0, 10);
-  const tally = ukSpentToday.get(agent);
-  const spentTodayGBP = tally && tally.day === day ? tally.total : 0;
+  const spentTodayGBP = dayTally.spent("uk", agent, day);
 
   const ts = new Date().toISOString();
   const v = evaluateUkPushPayment(payment, { policy: ukPolicy, spentTodayGBP });
-  if (v.decision === "allow") ukSpentToday.set(agent, { day, total: Math.round((spentTodayGBP + Number(payment.amountGBP)) * 100) / 100 });
+  if (v.decision === "allow") dayTally.add("uk", agent, day, Number(payment.amountGBP));
 
   const payeeMasked = maskAccountNumberUk(payment?.payeeAccountNumber);
   const signed = await signUkDecision({ id: payment?.id, agent, amountGBP: Number(payment?.amountGBP) || 0, payeeMasked, verdict: v.decision, code: v.code, ts });
@@ -1597,7 +1606,6 @@ app.post("/api/uk/evaluate", async (req, res) => {
 // ordinary transfers and Pix Automático's scheduling/retry rules for recurring ones, and signs the verdict in BRL.
 // Never initiates or settles a Pix payment, and "requires_approval" always means the payer acts in their own
 // banking app (server/br-pix.js).
-const brSpentToday = new Map(); // agent -> { day, total }
 const brPixAttempts = new Map(); // mandate id -> allowed-attempt timestamps (ms), last 7 days
 app.post("/api/br/evaluate", async (req, res) => {
   const { agent, mandate } = req.body || {};
@@ -1608,8 +1616,7 @@ app.post("/api/br/evaluate", async (req, res) => {
     brPolicy = JSON.parse(readFileSync(POLICY_FILE, "utf8")).br || {};
   } catch {}
   const day = new Date().toISOString().slice(0, 10);
-  const tally = brSpentToday.get(agent);
-  const spentTodayBRL = tally && tally.day === day ? tally.total : 0;
+  const spentTodayBRL = dayTally.spent("br", agent, day);
 
   const now = Date.now();
   const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
@@ -1619,7 +1626,7 @@ app.post("/api/br/evaluate", async (req, res) => {
   const ts = new Date().toISOString();
   const v = evaluatePixPayment(mandate, { policy: brPolicy, spentTodayBRL, attemptsInWindow });
   if (v.decision === "allow") {
-    brSpentToday.set(agent, { day, total: Math.round((spentTodayBRL + Number(mandate.amountBRL)) * 100) / 100 });
+    dayTally.add("br", agent, day, Number(mandate.amountBRL));
     if (mandate?.id && mandate?.recurring) brPixAttempts.set(mandate.id, [...attemptLog.filter((t) => t >= sevenDaysAgo), now]);
   }
 
@@ -1644,7 +1651,6 @@ app.post("/api/br/evaluate", async (req, res) => {
 // is a system fraud-detection gate (DENY, not a human pause), while consumer authorization/notice/stop-payment
 // rights under Regulation E are the human-approval path — and signs the verdict in USD. Never originates or settles
 // an ACH entry (server/us-ach.js).
-const usSpentToday = new Map(); // agent -> { day, total }
 app.post("/api/us/evaluate", async (req, res) => {
   const { agent, mandate } = req.body || {};
   if (!/^0x[0-9a-fA-F]{40}$/.test(agent || "")) return res.status(400).json({ error: "agent must be a 0x-prefixed 20-byte address" });
@@ -1654,12 +1660,11 @@ app.post("/api/us/evaluate", async (req, res) => {
     usPolicy = JSON.parse(readFileSync(POLICY_FILE, "utf8")).us || {};
   } catch {}
   const day = new Date().toISOString().slice(0, 10);
-  const tally = usSpentToday.get(agent);
-  const spentTodayUSD = tally && tally.day === day ? tally.total : 0;
+  const spentTodayUSD = dayTally.spent("us", agent, day);
 
   const ts = new Date().toISOString();
   const v = evaluateAchDebit(mandate, { policy: usPolicy, spentTodayUSD });
-  if (v.decision === "allow") usSpentToday.set(agent, { day, total: Math.round((spentTodayUSD + Number(mandate.amountUSD)) * 100) / 100 });
+  if (v.decision === "allow") dayTally.add("us", agent, day, Number(mandate.amountUSD));
 
   const payeeMasked = maskAccountNumberUs(mandate?.payeeAccountNumber);
   const signed = await signUsDecision({ id: mandate?.id, agent, amountUSD: Number(mandate?.amountUSD) || 0, payeeMasked, verdict: v.decision, code: v.code, ts });
@@ -1822,6 +1827,7 @@ const payouts = createPayouts({
   childAddress: childAddressFor,
   pseudoAddress,
   reputationCheck: (subjects) => reputation.check(subjects),
+  sendAlert,
 });
 // MCP guard (server/mcpguard.js + mcp/guard.js): SpendVeto in front of a payment
 // provider's MCP server. The guard process asks here before the provider sees

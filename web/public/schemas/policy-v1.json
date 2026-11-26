@@ -136,6 +136,22 @@
           "patternProperties": { "^[A-Z]{3}$": { "type": "number", "exclusiveMinimum": 0 } },
           "additionalProperties": false
         },
+        "currencyCaps": {
+          "type": "object",
+          "description": "Limits in a payout's own currency, major units, rolling 24h per agent — a currency with caps needs no USD rate. INR defaults: maxPerPayout 50000, dailyBudget 200000, requireApprovalAbove 25000.",
+          "patternProperties": {
+            "^[A-Z]{3}$": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "maxPerPayout": { "type": "number", "exclusiveMinimum": 0 },
+                "dailyBudget": { "type": "number", "exclusiveMinimum": 0 },
+                "requireApprovalAbove": { "type": "number", "minimum": 0 }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
         "approvalTimeoutSeconds": { "type": "integer", "minimum": 1, "description": "Default 86400; an unanswered approval fails closed." },
         "requireAgentToken": { "type": "boolean", "description": "Default true." }
       }

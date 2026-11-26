@@ -80,6 +80,7 @@
     "govern": "node govern/server.js",
     "govern:admin": "node govern/cli.js",
     "test:pg-storage": "node scripts/test-pg-storage.mjs",
+    "test:payouts": "node scripts/test-payouts.mjs",
     "test:govern": "node govern/tests/preflight.mjs && node --test --test-concurrency=1 \"govern/tests/*.test.mjs\""
   },
   "dependencies": {
